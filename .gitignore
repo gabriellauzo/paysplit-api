@@ -1,4 +1,5 @@
 .env
+paysplit.db
 venv/
 __pycache__/
 *.db
