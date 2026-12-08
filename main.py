@@ -3,6 +3,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
+from datetime import datetime
 
 from database import SessionLocal, Base, engine
 import models
@@ -98,6 +99,34 @@ class SplitRuleResponse(BaseModel):
     value: int
     priority: int
     status: str
+    model_config = {"from_attributes": True}
+
+class LedgerEntryResponse(BaseModel):
+    id: int
+    account_type: str
+    account_id: int | None = None
+    entry_type: str
+    amount_kobo: int
+    reference: str
+    description: str | None = None
+    created_at: datetime
+    model_config = {"from_attributes": True}
+
+class BalanceResponse(BaseModel):
+    account_type: str
+    account_id: int | None = None
+    balance_kobo: int
+
+class SplitExecute(BaseModel):
+    income_kobo: int
+    idempotency_key: str
+
+class SplitResponse(BaseModel):
+    id: int
+    income_kobo: int
+    status: str
+    idempotency_key: str
+    created_at: datetime
     model_config = {"from_attributes": True}
 
 @app.get("/health")
@@ -282,3 +311,165 @@ def delete_split_rule(rule_id: int, user: models.User = Depends(current_user), d
     db.delete(rule)
     db.commit()
     return None
+
+@app.get("/ledger", response_model=list[LedgerEntryResponse])
+def list_ledger(user: models.User = Depends(current_user), db: Session = Depends(get_db)):
+    return db.query(models.LedgerEntry).filter_by(user_id=user.id).order_by(models.LedgerEntry.created_at.desc()).all()
+
+@app.get("/ledger/balance", response_model=list[BalanceResponse])
+def get_balances(user: models.User = Depends(current_user), db: Session = Depends(get_db)):
+    from sqlalchemy import func
+
+    salary_credits = db.query(func.coalesce(func.sum(models.LedgerEntry.amount_kobo), 0)).filter_by(
+        user_id=user.id, account_type="salary", entry_type="credit"
+    ).scalar()
+    salary_debits = db.query(func.coalesce(func.sum(models.LedgerEntry.amount_kobo), 0)).filter_by(
+        user_id=user.id, account_type="salary", entry_type="debit"
+    ).scalar()
+    salary_balance = salary_credits - salary_debits
+
+    wallets = db.query(models.Wallet).filter_by(user_id=user.id).all()
+    balances = [BalanceResponse(account_type="salary", account_id=None, balance_kobo=salary_balance)]
+    for w in wallets:
+        credits = db.query(func.coalesce(func.sum(models.LedgerEntry.amount_kobo), 0)).filter_by(
+            user_id=user.id, account_type="wallet", account_id=w.id, entry_type="credit"
+        ).scalar()
+        debits = db.query(func.coalesce(func.sum(models.LedgerEntry.amount_kobo), 0)).filter_by(
+            user_id=user.id, account_type="wallet", account_id=w.id, entry_type="debit"
+        ).scalar()
+        balances.append(BalanceResponse(account_type="wallet", account_id=w.id, balance_kobo=credits - debits))
+    return balances
+
+def execute_split_engine(user_id: int, income_kobo: int, db: Session) -> dict:
+    """
+    Core split engine. Returns a dict with status and allocations.
+    Does NOT write to the database - the caller does.
+    """
+    # 1. Fetch rules in priority order
+    rules = db.query(models.SplitRule).filter_by(user_id=user_id, status="active").order_by(
+        models.SplitRule.priority, models.SplitRule.created_at
+    ).all()
+
+    if not rules:
+        return {"status": "failed", "reason": "No active rules", "allocations": []}
+
+    remaining = income_kobo
+    allocations = []
+
+    for rule in rules:
+        # 2. Calculate requested amount
+        if rule.method == "fixed":
+            requested = rule.value
+        else:  # percentage — basis points
+            requested = income_kobo * rule.value // 10000
+
+        # 3. Skip if insufficient (never partial-pay)
+        if requested > remaining:
+            allocations.append({
+                "rule_id": rule.id,
+                "destination": f"wallet:{rule.wallet_id}" if rule.wallet_id else f"beneficiary:{rule.beneficiary_id}",
+                "requested": requested,
+                "paid": 0,
+                "status": "skipped",
+                "reason": "insufficient_funds",
+            })
+            continue
+
+        # 4. Pay
+        allocations.append({
+            "rule_id": rule.id,
+            "destination": f"wallet:{rule.wallet_id}" if rule.wallet_id else f"beneficiary:{rule.beneficiary_id}",
+            "requested": requested,
+            "paid": requested,
+            "status": "paid",
+            "reason": None,
+        })
+        remaining -= requested
+
+    # 5. Determine overall status
+    paid_count = sum(1 for a in allocations if a["status"] == "paid")
+    if paid_count == len(allocations):
+        status = "completed"
+    elif paid_count == 0:
+        status = "failed"
+    else:
+        status = "partial"
+
+    return {"status": status, "remaining_kobo": remaining, "allocations": allocations}
+
+@app.post("/splits/execute", response_model=SplitResponse, status_code=201)
+def execute_split(body: SplitExecute, user: models.User = Depends(current_user), db: Session = Depends(get_db)):
+    # Idempotency check
+    existing = db.query(models.Split).filter_by(idempotency_key=body.idempotency_key).first()
+    if existing:
+        return existing
+
+    # Run the engine
+    result = execute_split_engine(user.id, body.income_kobo, db)
+
+    # Save the split record
+    split = models.Split(
+        user_id=user.id,
+        income_kobo=body.income_kobo,
+        status=result["status"],
+        idempotency_key=body.idempotency_key,
+    )
+    db.add(split)
+    db.flush()  # get split.id without committing yet
+
+    # Double-entry: Debit external (money came from Paystack)
+    db.add(models.LedgerEntry(
+        user_id=user.id, account_type="external", account_id=None,
+        entry_type="debit", amount_kobo=body.income_kobo,
+        reference=f"split-{split.id}-income",
+        description="Salary income from Paystack",
+    ))
+    # Double-entry: Credit salary (money arrived in salary account)
+    db.add(models.LedgerEntry(
+        user_id=user.id, account_type="salary", account_id=None,
+        entry_type="credit", amount_kobo=body.income_kobo,
+        reference=f"split-{split.id}-income",
+        description="Salary income",
+    ))
+
+    # Write ledger entries for each paid allocation
+    for alloc in result["allocations"]:
+        if alloc["status"] != "paid":
+            continue
+        ref = f"split-{split.id}-rule-{alloc['rule_id']}"
+        # Debit salary account
+        db.add(models.LedgerEntry(
+            user_id=user.id, account_type="salary", account_id=None,
+            entry_type="debit", amount_kobo=alloc["paid"], reference=ref,
+            description=f"Split rule {alloc['rule_id']}",
+        ))
+        # Credit destination
+        if alloc["destination"].startswith("wallet:"):
+            wallet_id = int(alloc["destination"].split(":")[1])
+            db.add(models.LedgerEntry(
+                user_id=user.id, account_type="wallet", account_id=wallet_id,
+                entry_type="credit", amount_kobo=alloc["paid"], reference=ref,
+                description=f"Split rule {alloc['rule_id']}",
+            ))
+        else:
+            db.add(models.LedgerEntry(
+                user_id=user.id, account_type="external", account_id=None,
+                entry_type="credit", amount_kobo=alloc["paid"], reference=ref,
+                description=f"Transfer to beneficiary {alloc['destination'].split(':')[1]}",
+            ))
+
+    db.commit()
+    db.refresh(split)
+    return split
+
+@app.get("/splits", response_model=list[SplitResponse])
+def list_splits(user: models.User = Depends(current_user), db: Session = Depends(get_db)):
+    return db.query(models.Split).filter_by(user_id=user.id).order_by(models.Split.created_at.desc()).all()
+
+@app.get("/splits/{split_id}", response_model=SplitResponse)
+def get_split(split_id: int, user: models.User = Depends(current_user), db: Session = Depends(get_db)):
+    split = db.query(models.Split).filter_by(id=split_id, user_id=user.id).first()
+    if not split:
+        raise HTTPException(status_code=404, detail="Split not found")
+    return split
+

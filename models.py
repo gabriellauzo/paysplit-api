@@ -41,7 +41,7 @@ class SplitRule(Base):
     method = Column(String, nullable=False)   # "fixed" or "percentage"
     value = Column(BigInteger, nullable=False)
     priority = Column(Integer, nullable=False)
-    status = Column(String, nullable=False, default="draft")
+    status = Column(String, nullable=False, default="active")
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     __table_args__ = (
@@ -49,3 +49,25 @@ class SplitRule(Base):
         UniqueConstraint("beneficiary_id"),
         CheckConstraint("(wallet_id IS NULL) != (beneficiary_id IS NULL)"),
     )
+
+class LedgerEntry(Base):
+    __tablename__ = "ledger_entries"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    account_type = Column(String, nullable=False)   # "salary", "wallet", "external"
+    account_id = Column(Integer, nullable=True)     # wallet_id if account_type="wallet"
+    entry_type = Column(String, nullable=False)     # "debit" or "credit"
+    amount_kobo = Column(BigInteger, nullable=False)
+    reference = Column(String, nullable=False, index=True)
+    description = Column(String, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+class Split(Base):
+    __tablename__ = "splits"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    income_kobo = Column(BigInteger, nullable=False)
+    status = Column(String, nullable=False, default="pending")  # pending, completed, partial, failed
+    idempotency_key = Column(String, unique=True, nullable=False, index=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
