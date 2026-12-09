@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import (Column, Integer, BigInteger, String, DateTime,
+from sqlalchemy import (Column, Integer, BigInteger, String, DateTime, Boolean,
                         ForeignKey, UniqueConstraint, CheckConstraint)
 from database import Base
 
@@ -14,6 +14,9 @@ class User(Base):
     email = Column(String, unique=True, nullable=False, index=True)
     password_hash = Column(String, nullable=False)
     kyc_status = Column(String, nullable=False, default="not_started")
+    email_verified = Column(Boolean, nullable=False, default=False)
+    nin_verified = Column(Boolean, nullable=False, default=False)   # flags only: raw IDs are never stored
+    bvn_verified = Column(Boolean, nullable=False, default=False)
     created_at = Column(DateTime, default=_now)
 
 
@@ -33,7 +36,7 @@ class Beneficiary(Base):
     name = Column(String, nullable=False)
     category = Column(String, nullable=False)
     bank_name = Column(String, nullable=False)
-    bank_code = Column(String, nullable=True)       # needed to send money (Paystack bank code)
+    bank_code = Column(String, nullable=True)       # needed to send money
     account_number = Column(String, nullable=False)
     account_name = Column(String, nullable=True)
     narration = Column(String, nullable=True)
@@ -116,7 +119,7 @@ class Transfer(Base):
 
 
 class VirtualAccount(Base):
-    """The dedicated Paystack account where a user's salary is paid."""
+    """The dedicated account where a user's salary is paid."""
     __tablename__ = "virtual_accounts"
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, unique=True)
@@ -128,11 +131,45 @@ class VirtualAccount(Base):
 
 
 class Payment(Base):
-    """One row per incoming Paystack payment. The unique reference blocks duplicates."""
+    """One row per incoming payment. The unique reference blocks duplicates."""
     __tablename__ = "payments"
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     reference = Column(String, nullable=False, unique=True, index=True)
     amount_kobo = Column(BigInteger, nullable=False)
-    status = Column(String, nullable=False, default="received")  # received, held_kyc, processed
+    status = Column(String, nullable=False, default="received")  # received, held_kyc, held_limit, processed
+    created_at = Column(DateTime, default=_now)
+
+
+class AuditLog(Base):
+    """Append-only record of sensitive actions. No personal data in `detail`."""
+    __tablename__ = "audit_logs"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    action = Column(String, nullable=False, index=True)
+    detail = Column(String, nullable=True)
+    created_at = Column(DateTime, default=_now)
+
+
+class AuthToken(Base):
+    """Single-use email-verification and password-reset tokens. Only the hash is stored."""
+    __tablename__ = "auth_tokens"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    purpose = Column(String, nullable=False)          # verify_email, reset_password
+    token_hash = Column(String, nullable=False, unique=True, index=True)
+    expires_at = Column(DateTime, nullable=False)
+    used = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, default=_now)
+
+
+class Notification(Base):
+    """In-app notification (email is sent separately)."""
+    __tablename__ = "notifications"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    kind = Column(String, nullable=False)
+    title = Column(String, nullable=False)
+    message = Column(String, nullable=False)
+    read = Column(Boolean, nullable=False, default=False)
     created_at = Column(DateTime, default=_now)

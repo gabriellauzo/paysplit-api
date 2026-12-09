@@ -1,5 +1,3 @@
-import hashlib
-import hmac
 import json
 import os
 import uuid
@@ -9,9 +7,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-import engine
+import audit
 import models
-import paystack_client
+import processing
+import providers
 import transfers
 from deps import get_db, current_user, require_kyc_approved
 
@@ -62,7 +61,14 @@ def require_admin(user: models.User = Depends(current_user)):
     return user
 
 
-# ---------- Salary (virtual) account ----------
+def _payment_provider():
+    try:
+        return providers.get_payment_provider()
+    except providers.UnsupportedRegion as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ---------- Salary (collection) account ----------
 
 @router.post("/account/virtual", response_model=VirtualAccountResponse, status_code=201)
 def create_virtual_account(body: VirtualAccountRequest,
@@ -73,22 +79,20 @@ def create_virtual_account(body: VirtualAccountRequest,
         return existing
 
     try:
-        customer_code = paystack_client.get_or_create_customer(
+        data = _payment_provider().create_collection_account(
             user.email, body.first_name, body.last_name, body.phone)
-        data = paystack_client.create_dedicated_account(customer_code)
-    except paystack_client.PaystackError as exc:
+    except providers.ProviderError as exc:
         raise HTTPException(status_code=502, detail=f"Payment provider error: {exc}")
 
-    account_number = data.get("account_number")
-    if not account_number:
+    if not data.get("account_number"):
         raise HTTPException(status_code=502, detail="Payment provider did not return an account number")
 
     va = models.VirtualAccount(
         user_id=user.id,
-        customer_code=customer_code,
-        account_number=account_number,
+        customer_code=data["customer_code"],
+        account_number=data["account_number"],
         account_name=data.get("account_name"),
-        bank_name=(data.get("bank") or {}).get("name"),
+        bank_name=data.get("bank_name"),
     )
     db.add(va)
     try:
@@ -124,8 +128,8 @@ def list_transfers(user: models.User = Depends(current_user), db: Session = Depe
 def admin_pay_in(body: PayInRequest, admin: models.User = Depends(require_admin),
                  db: Session = Depends(get_db)):
     """
-    Starts a real Paystack test-mode payment for a verified user. Nothing is credited here.
-    The money only counts when Paystack's signed charge.success webhook arrives.
+    Starts a real provider test-mode payment for a verified user. Nothing is credited here.
+    The money only counts when the provider's signed charge.success webhook arrives.
     """
     target = db.get(models.User, body.user_id)
     if not target:
@@ -135,28 +139,29 @@ def admin_pay_in(body: PayInRequest, admin: models.User = Depends(require_admin)
 
     reference = f"{PAYIN_PREFIX}{uuid.uuid4().hex[:16]}"
     try:
-        data = paystack_client.initialize_transaction(
+        data = _payment_provider().start_pay_in(
             target.email, body.amount_kobo, reference,
-            {"user_id": target.id, "initiated_by_admin": admin.id},
-        )
-    except paystack_client.PaystackError as exc:
+            {"user_id": target.id, "initiated_by_admin": admin.id})
+    except providers.ProviderError as exc:
         raise HTTPException(status_code=502, detail=f"Payment provider error: {exc}")
 
+    audit.log(db, "admin_pay_in_started", admin.id, f"target={target.id} ref={reference}")
     return {"reference": reference, "authorization_url": data.get("authorization_url")}
 
 
 @router.post("/admin/transfers/reconcile")
 def reconcile_transfers(admin: models.User = Depends(require_admin), db: Session = Depends(get_db)):
     """
-    Compares every pending transfer with Paystack's record of truth and settles it.
-    A transfer Paystack has never seen is re-sent with the SAME reference, so it cannot pay twice.
+    Compares every pending transfer with the provider's record of truth and settles it.
+    A transfer the provider has never seen is re-sent with the SAME reference, so it cannot pay twice.
     """
+    provider = _payment_provider()
     pending = [(t.id, t.reference) for t in db.query(models.Transfer).filter_by(status="pending").all()]
     results = []
     for transfer_id, reference in pending:
         try:
-            data = paystack_client.verify_transfer(reference)
-        except paystack_client.PaystackError as exc:
+            status = provider.get_transfer_status(reference)
+        except providers.ProviderError as exc:
             if exc.definite and "not found" in str(exc).lower():
                 transfers.dispatch_transfer(db, transfer_id)
                 results.append({"reference": reference, "action": "re-sent"})
@@ -164,7 +169,6 @@ def reconcile_transfers(admin: models.User = Depends(require_admin), db: Session
                 results.append({"reference": reference, "action": "provider_unreachable"})
             continue
 
-        status = (data.get("status") or "").lower()
         if status == "success":
             transfers.settle_transfer(db, transfer_id, "success")
             results.append({"reference": reference, "action": "settled_success"})
@@ -173,23 +177,15 @@ def reconcile_transfers(admin: models.User = Depends(require_admin), db: Session
             results.append({"reference": reference, "action": "settled_failed"})
         else:
             results.append({"reference": reference, "action": f"still_{status or 'pending'}"})
+    audit.log(db, "transfers_reconciled", admin.id, f"checked={len(pending)}")
     return {"checked": len(pending), "results": results}
 
 
-# ---------- Paystack webhook ----------
-
-def verify_signature(raw_body: bytes, signature: str | None) -> bool:
-    """Paystack signs the RAW body with HMAC-SHA512 using your secret key."""
-    secret = os.environ.get("PAYSTACK_SECRET_KEY", "")
-    if not secret or not signature:
-        return False
-    expected = hmac.new(secret.encode(), raw_body, hashlib.sha512).hexdigest()
-    return hmac.compare_digest(expected, signature)
-
+# ---------- Provider webhook ----------
 
 def _find_user_id(db: Session, data: dict, reference: str) -> int | None:
     """Works out which user a payment belongs to."""
-    # 1. A payment into a user's dedicated virtual account
+    # 1. A payment into a user's dedicated collection account
     customer_code = (data.get("customer") or {}).get("customer_code")
     if customer_code:
         va = db.query(models.VirtualAccount).filter_by(customer_code=customer_code).first()
@@ -212,8 +208,8 @@ def _find_user_id(db: Session, data: dict, reference: str) -> int | None:
 async def paystack_webhook(request: Request, db: Session = Depends(get_db)):
     raw = await request.body()
 
-    # 1. Reject anything that was not signed by Paystack
-    if not verify_signature(raw, request.headers.get("x-paystack-signature")):
+    # 1. Reject anything that was not signed by the provider
+    if not _payment_provider().verify_webhook(raw, request.headers):
         raise HTTPException(status_code=401, detail="Invalid signature")
 
     try:
@@ -242,14 +238,14 @@ async def paystack_webhook(request: Request, db: Session = Depends(get_db)):
 
     data = event.get("data") or {}
     reference = data.get("reference")
-    amount = data.get("amount")            # Paystack sends kobo
+    amount = data.get("amount")            # sent in kobo
 
     if not reference or not isinstance(amount, int) or amount <= 0 or data.get("currency", "NGN") != "NGN":
         return {"status": "ignored"}
 
     user_id = _find_user_id(db, data, reference)
     if user_id is None:
-        return {"status": "unknown_account"}   # 200 so Paystack does not retry forever
+        return {"status": "unknown_account"}   # 200 so the provider does not retry forever
 
     # 4. Duplicate protection: the reference is unique in the database
     payment = db.query(models.Payment).filter_by(reference=reference).first()
@@ -266,20 +262,9 @@ async def paystack_webhook(request: Request, db: Session = Depends(get_db)):
     if payment.status == "processed":
         return {"status": "duplicate"}
 
-    # 5. Disbursement stays blocked until KYC is approved
-    user = db.get(models.User, user_id)
-    if user.kyc_status != "approved":
-        payment.status = "held_kyc"
-        db.commit()
-        return {"status": "held_kyc"}
-
-    # 6. Run the split. The key comes from the Paystack reference, so a retry
-    #    can never create a second split for the same payment.
+    # 5. KYC gate, tier limit and the split all live in one shared function
     try:
-        split = engine.record_split(user.id, payment.amount_kobo, f"paystack-{reference}", db)
+        outcome = processing.process_payment(db, payment)
     except ValueError:
-        raise HTTPException(status_code=500, detail="Could not record split")  # Paystack will retry
-
-    payment.status = "processed"
-    db.commit()
-    return {"status": "processed", "split_id": split.id}
+        raise HTTPException(status_code=500, detail="Could not record split")  # provider will retry
+    return {"status": outcome}

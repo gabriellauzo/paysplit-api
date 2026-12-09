@@ -1,4 +1,3 @@
-import os
 from datetime import datetime
 from typing import Literal
 
@@ -10,12 +9,17 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 from database import Base, engine as db_engine
+import audit
+import email_client
+import extras
+import limits
 import models
-import security
-import engine
 import payments
-from deps import get_db, current_user, require_kyc_approved
-from dojah_client import verify_nin, verify_bvn
+import providers
+import security
+from deps import get_db, current_user
+from notify import notify
+from ratelimit import rate_limit
 
 Base.metadata.create_all(db_engine)
 app = FastAPI(title="PaySplit API")
@@ -25,6 +29,7 @@ app = FastAPI(title="PaySplit API")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 app.include_router(payments.router)
+app.include_router(extras.router)
 
 
 # ---------- Request and response shapes ----------
@@ -115,27 +120,10 @@ class SplitRuleResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
-class LedgerEntryResponse(BaseModel):
-    id: int
-    account_type: str
-    account_id: int | None = None
-    entry_type: str
-    amount_kobo: int
-    reference: str
-    description: str | None = None
-    created_at: datetime
-    model_config = {"from_attributes": True}
-
-
 class BalanceResponse(BaseModel):
     account_type: str
     account_id: int | None = None
     balance_kobo: int
-
-
-class SplitExecute(BaseModel):
-    income_kobo: int = Field(gt=0)
-    idempotency_key: str = Field(min_length=8, max_length=100)
 
 
 class SplitResponse(BaseModel):
@@ -170,7 +158,7 @@ def health():
 
 
 @app.post("/auth/signup", status_code=201)
-def signup(body: Credentials, db: Session = Depends(get_db)):
+def signup(body: Credentials, db: Session = Depends(get_db), _rl=Depends(rate_limit("signup", 10, 60))):
     email = body.email.lower()
     if db.query(models.User).filter_by(email=email).first():
         raise HTTPException(status_code=409, detail="Email already registered")
@@ -181,20 +169,25 @@ def signup(body: Credentials, db: Session = Depends(get_db)):
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Email already registered")
-    return {"id": user.id, "email": user.email}
+    extras.send_verification(db, user)
+    audit.log(db, "signup", user.id)
+    return {"id": user.id, "email": user.email, "email_verified": False}
 
 
 @app.post("/auth/login")
-def login(body: Credentials, db: Session = Depends(get_db)):
+def login(body: Credentials, db: Session = Depends(get_db), _rl=Depends(rate_limit("login", 10, 60))):
     user = db.query(models.User).filter_by(email=body.email.lower()).first()
     if not user or not security.verify_password(body.password, user.password_hash):
+        audit.log(db, "login_failed", user.id if user else None)
         raise HTTPException(status_code=401, detail="Invalid email or password")
+    audit.log(db, "login", user.id)
     return {"access_token": security.create_token(user.id), "token_type": "bearer"}
 
 
 @app.get("/me")
 def me(user: models.User = Depends(current_user)):
-    return {"id": user.id, "email": user.email, "kyc_status": user.kyc_status}
+    return {"id": user.id, "email": user.email, "kyc_status": user.kyc_status,
+            "email_verified": bool(user.email_verified), "kyc_tier": limits.tier(user)}
 
 
 # ---------- Wallets ----------
@@ -347,6 +340,7 @@ def create_split_rule(body: SplitRuleCreate, user: models.User = Depends(current
         db.rollback()
         raise HTTPException(status_code=409, detail="A rule already exists for this destination")
     db.refresh(rule)
+    audit.log(db, "rule_created", user.id, f"rule={rule.id}")
     return rule
 
 
@@ -380,6 +374,7 @@ def update_split_rule(rule_id: int, body: SplitRuleUpdate, user: models.User = D
 
     db.commit()
     db.refresh(rule)
+    audit.log(db, "rule_updated", user.id, f"rule={rule.id}")
     return rule
 
 
@@ -390,15 +385,11 @@ def delete_split_rule(rule_id: int, user: models.User = Depends(current_user), d
         raise HTTPException(status_code=404, detail="Split rule not found")
     db.delete(rule)
     db.commit()
+    audit.log(db, "rule_deleted", user.id, f"rule={rule_id}")
     return None
 
 
-# ---------- Ledger ----------
-
-@app.get("/ledger", response_model=list[LedgerEntryResponse])
-def list_ledger(user: models.User = Depends(current_user), db: Session = Depends(get_db)):
-    return db.query(models.LedgerEntry).filter_by(user_id=user.id).order_by(models.LedgerEntry.created_at.desc()).all()
-
+# ---------- Balances (derived from the ledger; history lives in extras.py) ----------
 
 def _sum(db: Session, user_id: int, account_type: str, entry_type: str, account_id: int | None = None) -> int:
     q = db.query(func.coalesce(func.sum(models.LedgerEntry.amount_kobo), 0)).filter_by(
@@ -421,18 +412,6 @@ def get_balances(user: models.User = Depends(current_user), db: Session = Depend
 
 
 # ---------- Splits ----------
-
-@app.post("/splits/execute", response_model=SplitResponse, status_code=201)
-def execute_split(body: SplitExecute, user: models.User = Depends(require_kyc_approved), db: Session = Depends(get_db)):
-    # Local testing only. On a public server this stays off: income must come
-    # from a confirmed payment (Paystack webhook), never from the client.
-    if os.getenv("ALLOW_MANUAL_INCOME", "").lower() != "true":
-        raise HTTPException(status_code=403, detail="Manual income is disabled")
-    try:
-        return engine.record_split(user.id, body.income_kobo, body.idempotency_key, db)
-    except ValueError:
-        raise HTTPException(status_code=409, detail="Could not record split")
-
 
 @app.get("/splits", response_model=list[SplitResponse])
 def list_splits(user: models.User = Depends(current_user), db: Session = Depends(get_db)):
@@ -458,19 +437,38 @@ def get_split_allocations(split_id: int, user: models.User = Depends(current_use
 # ---------- KYC ----------
 
 @app.post("/kyc/verify")
-def verify_kyc(body: KycRequest, user: models.User = Depends(current_user), db: Session = Depends(get_db)):
-    if body.id_type == "nin":
-        success, data = verify_nin(body.id_number)
-    else:
-        success, data = verify_bvn(body.id_number)
+def verify_kyc(body: KycRequest, user: models.User = Depends(current_user),
+               db: Session = Depends(get_db), _rl=Depends(rate_limit("kyc", 5, 60))):
+    if not user.email_verified:
+        raise HTTPException(status_code=403, detail="Verify your email before starting KYC")
+
+    try:
+        provider = providers.get_verification_provider()
+    except providers.UnsupportedRegion as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    success, _data = provider.verify_identity(body.id_type, body.id_number)
+    user_id, user_email = user.id, user.email
 
     if success:
+        if body.id_type == "nin":
+            user.nin_verified = True
+        else:
+            user.bvn_verified = True
         user.kyc_status = "approved"
         db.commit()
-        return {"status": "approved", "message": f"{body.id_type.upper()} verified successfully"}
+        audit.log(db, "kyc_approved", user_id, f"{body.id_type} verified")
+        notify(db, user_id, "kyc_approved", "Identity verified", f"Your {body.id_type.upper()} was verified.")
+        email_client.send_email(user_email, "PaySplit: identity verified",
+                                f"Your {body.id_type.upper()} was verified. You can now receive and split salary.")
+        return {"status": "approved", "tier": limits.tier(user),
+                "per_payment_limit_kobo": limits.limit_kobo(user),
+                "liveness": "not_implemented"}
 
     # A failed attempt never downgrades someone who is already approved
     if user.kyc_status != "approved":
         user.kyc_status = "rejected"
         db.commit()
+    audit.log(db, "kyc_failed", user_id, body.id_type)
+    notify(db, user_id, "kyc_failed", "Verification failed", "We could not verify that ID. Please check it and try again.")
     raise HTTPException(status_code=400, detail="KYC verification failed")
