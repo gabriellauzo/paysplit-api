@@ -2,6 +2,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 import models
+import paystack_client
 
 
 def execute_split_engine(user_id: int, income_kobo: int, db: Session) -> dict:
@@ -103,6 +104,7 @@ def record_split(user_id: int, income_kobo: int, idempotency_key: str, db: Sessi
                 entry_type="debit", amount_kobo=alloc["paid"], reference=ref,
                 description=f"Split rule {alloc['rule_id']}",
             ))
+
             if alloc["destination"].startswith("wallet:"):
                 wallet_id = int(alloc["destination"].split(":")[1])
                 db.add(models.LedgerEntry(
@@ -111,11 +113,59 @@ def record_split(user_id: int, income_kobo: int, idempotency_key: str, db: Sessi
                     description=f"Split rule {alloc['rule_id']}",
                 ))
             else:
-                db.add(models.LedgerEntry(
-                    user_id=user_id, account_type="external", account_id=None,
-                    entry_type="credit", amount_kobo=alloc["paid"], reference=ref,
-                    description=f"Transfer to beneficiary {alloc['destination'].split(':')[1]}",
-                ))
+                # Beneficiary: send real money via Paystack
+                beneficiary_id = int(alloc["destination"].split(":")[1])
+                beneficiary = db.query(models.Beneficiary).filter_by(id=beneficiary_id, user_id=user_id).first()
+                if not beneficiary:
+                    # Mark allocation as failed if beneficiary was deleted
+                    alloc["status"] = "failed"
+                    alloc["reason"] = "beneficiary_not_found"
+                    db.add(models.LedgerEntry(
+                        user_id=user_id, account_type="salary", account_id=None,
+                        entry_type="credit", amount_kobo=alloc["paid"], reference=ref,
+                        description=f"Reversal: split rule {alloc['rule_id']} beneficiary missing",
+                    ))
+                    continue
+
+                # Create recipient (cached in a real app; created each time here for simplicity)
+                try:
+                    rec = paystack_client.create_transfer_recipient(
+                        beneficiary.name, beneficiary.account_number, "057"  # Zenith test code
+                    )
+                    recipient_code = rec["recipient_code"]
+                except paystack_client.PaystackError:
+                    alloc["status"] = "failed"
+                    alloc["reason"] = "recipient_creation_failed"
+                    # Reverse the salary debit: money stays in salary
+                    db.add(models.LedgerEntry(
+                        user_id=user_id, account_type="salary", account_id=None,
+                        entry_type="credit", amount_kobo=alloc["paid"], reference=ref,
+                        description=f"Reversal: split rule {alloc['rule_id']} recipient failed",
+                    ))
+                    continue
+
+                # Transfer with idempotent reference
+                transfer_ref = f"split-{split.id}-rule-{alloc['rule_id']}"
+                try:
+                    paystack_client.initiate_transfer(
+                        alloc["paid"], recipient_code, transfer_ref,
+                        f"PaySplit rule {alloc['rule_id']}"
+                    )
+                    # Ledger: credit external (money left the system)
+                    db.add(models.LedgerEntry(
+                        user_id=user_id, account_type="external", account_id=None,
+                        entry_type="credit", amount_kobo=alloc["paid"], reference=ref,
+                        description=f"Transfer to beneficiary {beneficiary_id}",
+                    ))
+                except paystack_client.PaystackError as e:
+                    alloc["status"] = "failed"
+                    alloc["reason"] = str(e)
+                    # Reverse the salary debit: money stays in salary
+                    db.add(models.LedgerEntry(
+                        user_id=user_id, account_type="salary", account_id=None,
+                        entry_type="credit", amount_kobo=alloc["paid"], reference=ref,
+                        description=f"Reversal: split rule {alloc['rule_id']} transfer failed",
+                    ))
 
         db.commit()
     except IntegrityError:

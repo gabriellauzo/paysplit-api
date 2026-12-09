@@ -65,3 +65,25 @@ def initialize_transaction(email: str, amount_kobo: int, reference: str, metadat
         "reference": reference,
         "metadata": metadata,
     })
+
+def create_transfer_recipient(name: str, account_number: str, bank_code: str) -> dict:
+    """Creates a Paystack recipient. Returns data containing recipient_code."""
+    return _request("POST", "/transferrecipient", {
+        "type": "nuban",
+        "name": name,
+        "account_number": account_number,
+        "bank_code": bank_code,
+        "currency": "NGN",
+    })
+
+
+def initiate_transfer(amount_kobo: int, recipient_code: str, reference: str, reason: str) -> dict:
+    """Sends money. Retrying with the same reference prevents double payment."""
+    return _request("POST", "/transfer", {
+        "source": "balance",
+        "amount": amount_kobo,
+        "recipient": recipient_code,
+        "reference": reference,
+        "reason": reason,
+        "currency": "NGN",
+    })
