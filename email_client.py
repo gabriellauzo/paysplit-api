@@ -24,7 +24,7 @@ def send_email(to_email: str, subject: str, text: str) -> bool:
     msg['To'] = to_email
 
     try:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10) as server:
             server.login(SMTP_USER, SMTP_PASSWORD)
             server.sendmail(SENDER_EMAIL, [to_email], msg.as_string())
         return True
