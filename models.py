@@ -1,8 +1,8 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, BigInteger, String, DateTime, ForeignKey
-from database import Base
 from sqlalchemy import (Column, Integer, BigInteger, String, DateTime,
                         ForeignKey, UniqueConstraint, CheckConstraint)
+from database import Base
+
 
 class User(Base):
     __tablename__ = "users"
@@ -12,6 +12,7 @@ class User(Base):
     kyc_status = Column(String, nullable=False, default="not_started")
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
+
 class Wallet(Base):
     __tablename__ = "wallets"
     id = Column(Integer, primary_key=True)
@@ -20,10 +21,11 @@ class Wallet(Base):
     category = Column(String, nullable=False)
     target_kobo = Column(BigInteger, nullable=True)
 
+
 class Beneficiary(Base):
     __tablename__ = "beneficiaries"
     id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     name = Column(String, nullable=False)
     category = Column(String, nullable=False)
     bank_name = Column(String, nullable=False)
@@ -31,15 +33,16 @@ class Beneficiary(Base):
     account_name = Column(String, nullable=True)
     narration = Column(String, nullable=True)
 
+
 class SplitRule(Base):
     __tablename__ = "split_rules"
     id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     name = Column(String, nullable=False)
     wallet_id = Column(Integer, ForeignKey("wallets.id"), nullable=True)
     beneficiary_id = Column(Integer, ForeignKey("beneficiaries.id"), nullable=True)
     method = Column(String, nullable=False)   # "fixed" or "percentage"
-    value = Column(BigInteger, nullable=False)
+    value = Column(BigInteger, nullable=False)  # kobo for fixed, basis points for percentage
     priority = Column(Integer, nullable=False)
     status = Column(String, nullable=False, default="active")
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
@@ -49,6 +52,7 @@ class SplitRule(Base):
         UniqueConstraint("beneficiary_id"),
         CheckConstraint("(wallet_id IS NULL) != (beneficiary_id IS NULL)"),
     )
+
 
 class LedgerEntry(Base):
     __tablename__ = "ledger_entries"
@@ -62,12 +66,17 @@ class LedgerEntry(Base):
     description = Column(String, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
+
 class Split(Base):
     __tablename__ = "splits"
     id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     income_kobo = Column(BigInteger, nullable=False)
     status = Column(String, nullable=False, default="pending")  # pending, completed, partial, failed
-    idempotency_key = Column(String, unique=True, nullable=False, index=True)
+    idempotency_key = Column(String, nullable=False)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
+    # A key is unique per user, so one user can never read another user's split by reusing a key
+    __table_args__ = (
+        UniqueConstraint("user_id", "idempotency_key", name="uq_split_user_key"),
+    )
