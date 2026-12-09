@@ -3,6 +3,7 @@ from sqlalchemy.exc import IntegrityError
 
 import models
 import paystack_client
+import email_client
 
 
 def execute_split_engine(user_id: int, income_kobo: int, db: Session) -> dict:
@@ -168,6 +169,22 @@ def record_split(user_id: int, income_kobo: int, idempotency_key: str, db: Sessi
                     ))
 
         db.commit()
+
+        # Send receipt (non-blocking — failure doesn't affect the split)
+        user = db.get(models.User, user_id)
+        if user:
+            email_client.send_email(
+                to_email=user.email,
+                subject="PaySplit: Your salary has been split",
+                text=(
+                    f"Hi,\n\n"
+                    f"Your salary of ₦{income_kobo / 100:,.2f} has been processed.\n"
+                    f"Status: {result['status']}\n"
+                    f"Remaining in salary account: ₦{result['remaining_kobo'] / 100:,.2f}\n\n"
+                    f"Log in to view your ledger and balances.\n\n"
+                    f"— PaySplit"
+                ),
+            )
     except IntegrityError:
         # Two identical requests raced: the database kept one, so return it
         db.rollback()
