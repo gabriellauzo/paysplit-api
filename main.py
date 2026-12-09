@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Literal
 
 from fastapi import FastAPI, Depends, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -18,6 +19,11 @@ from dojah_client import verify_nin, verify_bvn
 
 Base.metadata.create_all(db_engine)
 app = FastAPI(title="PaySplit API")
+
+# Web and mobile clients call this API from other origins. We use bearer tokens in a
+# header (not cookies), so allowing all origins is safe here.
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
 app.include_router(payments.router)
 
 
@@ -228,8 +234,16 @@ def delete_wallet(wallet_id: int, user: models.User = Depends(current_user), db:
     wallet = db.query(models.Wallet).filter_by(id=wallet_id, user_id=user.id).first()
     if not wallet:
         raise HTTPException(status_code=404, detail="Wallet not found")
-    db.delete(wallet)
-    db.commit()
+    if db.query(models.SplitRule).filter_by(wallet_id=wallet.id).first():
+        raise HTTPException(status_code=409, detail="This wallet has a split rule. Delete or change the rule first.")
+    if db.query(models.LedgerEntry).filter_by(user_id=user.id, account_type="wallet", account_id=wallet.id).first():
+        raise HTTPException(status_code=409, detail="This wallet has transaction history and cannot be deleted")
+    try:
+        db.delete(wallet)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="This wallet is still in use")
     return None
 
 
@@ -273,12 +287,32 @@ def delete_beneficiary(beneficiary_id: int, user: models.User = Depends(current_
     beneficiary = db.query(models.Beneficiary).filter_by(id=beneficiary_id, user_id=user.id).first()
     if not beneficiary:
         raise HTTPException(status_code=404, detail="Beneficiary not found")
-    db.delete(beneficiary)
-    db.commit()
+    if db.query(models.SplitRule).filter_by(beneficiary_id=beneficiary.id).first():
+        raise HTTPException(status_code=409, detail="This beneficiary has a split rule. Delete or change the rule first.")
+    if db.query(models.Transfer).filter_by(beneficiary_id=beneficiary.id).first():
+        raise HTTPException(status_code=409, detail="This beneficiary has transfer history and cannot be deleted")
+    try:
+        db.delete(beneficiary)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="This beneficiary is still in use")
     return None
 
 
 # ---------- Split rules ----------
+
+def _percentage_total(db: Session, user_id: int, exclude_rule_id: int | None = None) -> int:
+    """Sum of the user's percentage rules (in basis points), ignoring paused ones."""
+    q = db.query(func.coalesce(func.sum(models.SplitRule.value), 0)).filter(
+        models.SplitRule.user_id == user_id,
+        models.SplitRule.method == "percentage",
+        models.SplitRule.status != "paused",
+    )
+    if exclude_rule_id is not None:
+        q = q.filter(models.SplitRule.id != exclude_rule_id)
+    return q.scalar()
+
 
 @app.post("/split-rules", response_model=SplitRuleResponse, status_code=201)
 def create_split_rule(body: SplitRuleCreate, user: models.User = Depends(current_user), db: Session = Depends(get_db)):
@@ -287,6 +321,10 @@ def create_split_rule(body: SplitRuleCreate, user: models.User = Depends(current
 
     if body.method == "percentage" and body.value > 10000:
         raise HTTPException(status_code=422, detail="A percentage rule cannot exceed 10000 basis points (100%)")
+
+    # Reject over-allocation: all percentage rules together cannot pass 100%
+    if body.method == "percentage" and _percentage_total(db, user.id) + body.value > 10000:
+        raise HTTPException(status_code=422, detail="Your percentage rules would add up to more than 100%")
 
     if body.wallet_id is not None:
         if not db.query(models.Wallet).filter_by(id=body.wallet_id, user_id=user.id).first():
@@ -299,6 +337,8 @@ def create_split_rule(body: SplitRuleCreate, user: models.User = Depends(current
         user_id=user.id, name=body.name,
         wallet_id=body.wallet_id, beneficiary_id=body.beneficiary_id,
         method=body.method, value=body.value, priority=body.priority,
+        # Before KYC approval a rule can only be a draft (PRD FR-06)
+        status="active" if user.kyc_status == "approved" else "draft",
     )
     db.add(rule)
     try:
@@ -328,6 +368,15 @@ def update_split_rule(rule_id: int, body: SplitRuleUpdate, user: models.User = D
     if rule.method == "percentage" and rule.value > 10000:
         db.rollback()
         raise HTTPException(status_code=422, detail="A percentage rule cannot exceed 10000 basis points (100%)")
+
+    if body.status == "active" and user.kyc_status != "approved":
+        db.rollback()
+        raise HTTPException(status_code=403, detail="KYC verification required to activate a rule")
+
+    if rule.method == "percentage" and rule.status != "paused" \
+            and _percentage_total(db, user.id, rule.id) + rule.value > 10000:
+        db.rollback()
+        raise HTTPException(status_code=422, detail="Your percentage rules would add up to more than 100%")
 
     db.commit()
     db.refresh(rule)
