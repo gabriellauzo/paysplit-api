@@ -76,7 +76,29 @@ class Split(Base):
     idempotency_key = Column(String, nullable=False)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
-    # A key is unique per user, so one user can never read another user's split by reusing a key
     __table_args__ = (
         UniqueConstraint("user_id", "idempotency_key", name="uq_split_user_key"),
     )
+
+
+class VirtualAccount(Base):
+    """The dedicated Paystack account where a user's salary is paid."""
+    __tablename__ = "virtual_accounts"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, unique=True)
+    customer_code = Column(String, nullable=False, unique=True, index=True)
+    account_number = Column(String, nullable=False)
+    account_name = Column(String, nullable=True)
+    bank_name = Column(String, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class Payment(Base):
+    """One row per incoming Paystack payment. The unique reference blocks duplicates."""
+    __tablename__ = "payments"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    reference = Column(String, nullable=False, unique=True, index=True)
+    amount_kobo = Column(BigInteger, nullable=False)
+    status = Column(String, nullable=False, default="received")  # received, held_kyc, processed
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
