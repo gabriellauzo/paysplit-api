@@ -105,10 +105,21 @@ class PaystackProvider(PaymentProvider):
         """Paystack signs the RAW body with HMAC-SHA512 using the secret key."""
         secret = os.environ.get("PAYSTACK_SECRET_KEY", "")
         signature = headers.get("x-paystack-signature")
+
+        # TEMP DEBUG — remove after fixing
+        print(f"[WEBHOOK DEBUG] secret_len={len(secret)} secret_start={secret[:12] if secret else 'MISSING'}")
+        print(f"[WEBHOOK DEBUG] signature_start={signature[:20] if signature else 'MISSING'}")
+        print(f"[WEBHOOK DEBUG] raw_body_len={len(raw_body)}")
+        print(f"[WEBHOOK DEBUG] raw_body_preview={raw_body[:100]}")
+
         if not secret or not signature:
+            print("[WEBHOOK DEBUG] FAIL: secret or signature missing")
             return False
+
         expected = hmac.new(secret.encode(), raw_body, hashlib.sha512).hexdigest()
-        return hmac.compare_digest(expected, signature)
+        match = hmac.compare_digest(expected, signature)
+        print(f"[WEBHOOK DEBUG] expected_start={expected[:20]} match={match}")
+        return match
 
 
 class DojahProvider(VerificationProvider):
