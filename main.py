@@ -15,6 +15,10 @@ import engine
 import payments
 from deps import get_db, current_user
 
+from typing import Literal
+from pydantic import BaseModel
+from dojah_client import verify_nin, verify_bvn
+
 Base.metadata.create_all(db_engine)
 app = FastAPI(title="PaySplit API")
 app.include_router(payments.router)
@@ -135,6 +139,11 @@ class SplitResponse(BaseModel):
     idempotency_key: str
     created_at: datetime
     model_config = {"from_attributes": True}
+
+
+class KycRequest(BaseModel):
+    id_type: Literal["nin", "bvn"]
+    id_number: str
 
 
 # ---------- Health and auth ----------
@@ -374,3 +383,28 @@ def get_split(split_id: int, user: models.User = Depends(current_user), db: Sess
     if not split:
         raise HTTPException(status_code=404, detail="Split not found")
     return split
+
+
+@app.post("/kyc/verify")
+def verify_kyc(
+    body: KycRequest,
+    user: models.User = Depends(current_user),
+    db: Session = Depends(get_db)
+):
+    # Route to the correct verification function based on the user's choice
+    if body.id_type == "nin":
+        success, data = verify_nin(body.id_number)
+    else:
+        success, data = verify_bvn(body.id_number)
+
+    if success:
+        user.kyc_status = "approved"
+        db.commit()
+        return {"status": "approved", "message": f"{body.id_type.upper()} verified successfully"}
+    else:
+        user.kyc_status = "rejected"
+        db.commit()
+        raise HTTPException(
+            status_code=400,
+            detail=f"KYC verification failed: {data.get('error', 'Unknown error')}"
+        )
