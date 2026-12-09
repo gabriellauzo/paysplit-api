@@ -13,10 +13,8 @@ import models
 import security
 import engine
 import payments
-from deps import get_db, current_user
+from deps import get_db, current_user, require_kyc_approved
 
-from typing import Literal
-from pydantic import BaseModel
 from dojah_client import verify_nin, verify_bvn
 
 Base.metadata.create_all(db_engine)
@@ -361,7 +359,7 @@ def get_balances(user: models.User = Depends(current_user), db: Session = Depend
 # ---------- Splits ----------
 
 @app.post("/splits/execute", response_model=SplitResponse, status_code=201)
-def execute_split(body: SplitExecute, user: models.User = Depends(current_user), db: Session = Depends(get_db)):
+def execute_split(body: SplitExecute, user: models.User = Depends(require_kyc_approved), db: Session = Depends(get_db)):
     # Local testing only. On a public server this stays off: income must come
     # from a confirmed payment (Paystack webhook), never from the client.
     if os.getenv("ALLOW_MANUAL_INCOME", "").lower() != "true":
