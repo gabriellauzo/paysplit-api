@@ -1,9 +1,11 @@
+import uuid
+
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
-import models
-import paystack_client
 import email_client
+import models
+import transfers
 
 
 def execute_split_engine(user_id: int, income_kobo: int, db: Session) -> dict:
@@ -31,6 +33,17 @@ def execute_split_engine(user_id: int, income_kobo: int, db: Session) -> dict:
         else:
             requested = income_kobo * rule.value // 10000
 
+        # A beneficiary must exist, belong to the user and have a bank code
+        if rule.beneficiary_id:
+            ben = db.get(models.Beneficiary, rule.beneficiary_id)
+            if not ben or ben.user_id != user_id or not ben.bank_code:
+                allocations.append({
+                    "rule_id": rule.id, "destination": destination,
+                    "requested": requested, "paid": 0,
+                    "status": "skipped", "reason": "beneficiary_invalid",
+                })
+                continue
+
         # Never partial-pay: skip if the full amount is not available
         if requested > remaining:
             allocations.append({
@@ -47,15 +60,7 @@ def execute_split_engine(user_id: int, income_kobo: int, db: Session) -> dict:
         })
         remaining -= requested
 
-    paid_count = sum(1 for a in allocations if a["status"] == "paid")
-    if paid_count == len(allocations):
-        status = "completed"
-    elif paid_count == 0:
-        status = "failed"
-    else:
-        status = "partial"
-
-    return {"status": status, "remaining_kobo": remaining, "allocations": allocations}
+    return {"remaining_kobo": remaining, "allocations": allocations}
 
 
 def _find_split(db: Session, user_id: int, key: str):
@@ -64,21 +69,22 @@ def _find_split(db: Session, user_id: int, key: str):
 
 def record_split(user_id: int, income_kobo: int, idempotency_key: str, db: Session) -> models.Split:
     """
-    Runs the engine and writes the split plus balanced ledger entries in ONE commit.
-    Safe to call twice with the same key: the second call returns the first split.
+    Step 1 (one commit): the split, allocations, balanced ledger entries, and PENDING transfers.
+    Step 2 (after the commit): send each pending transfer to Paystack.
+    Money is committed in our books before it can leave, and a crash can never lose a transfer:
+    the pending row stays and reconcile finishes it. Same key twice returns the first split.
     """
     existing = _find_split(db, user_id, idempotency_key)
     if existing:
         return existing
 
     result = execute_split_engine(user_id, income_kobo, db)
+    new_transfer_ids = []
 
     try:
         split = models.Split(
-            user_id=user_id,
-            income_kobo=income_kobo,
-            status=result["status"],
-            idempotency_key=idempotency_key,
+            user_id=user_id, income_kobo=income_kobo,
+            status="pending", idempotency_key=idempotency_key,
         )
         db.add(split)
         db.flush()  # get split.id without committing yet
@@ -95,96 +101,58 @@ def record_split(user_id: int, income_kobo: int, idempotency_key: str, db: Sessi
             reference=f"split-{split.id}-income", description="Salary income",
         ))
 
-        # Each paid rule: debit salary, credit the destination
-        for alloc in result["allocations"]:
-            if alloc["status"] != "paid":
+        allocation_rows = []
+        for a in result["allocations"]:
+            alloc = models.Allocation(
+                split_id=split.id, rule_id=a["rule_id"], destination=a["destination"],
+                requested_kobo=a["requested"], paid_kobo=0,
+                status=a["status"], reason=a["reason"],
+            )
+            db.add(alloc)
+            allocation_rows.append(alloc)
+            if a["status"] != "paid":
                 continue
-            ref = f"split-{split.id}-rule-{alloc['rule_id']}"
+            db.flush()  # get alloc.id
+
+            ref = f"split-{split.id}-rule-{a['rule_id']}"
+            # Debit the salary account
             db.add(models.LedgerEntry(
                 user_id=user_id, account_type="salary", account_id=None,
-                entry_type="debit", amount_kobo=alloc["paid"], reference=ref,
-                description=f"Split rule {alloc['rule_id']}",
+                entry_type="debit", amount_kobo=a["paid"], reference=ref,
+                description=f"Split rule {a['rule_id']}",
             ))
+            alloc.paid_kobo = a["paid"]
 
-            if alloc["destination"].startswith("wallet:"):
-                wallet_id = int(alloc["destination"].split(":")[1])
+            if a["destination"].startswith("wallet:"):
+                wallet_id = int(a["destination"].split(":")[1])
                 db.add(models.LedgerEntry(
                     user_id=user_id, account_type="wallet", account_id=wallet_id,
-                    entry_type="credit", amount_kobo=alloc["paid"], reference=ref,
-                    description=f"Split rule {alloc['rule_id']}",
+                    entry_type="credit", amount_kobo=a["paid"], reference=ref,
+                    description=f"Split rule {a['rule_id']}",
                 ))
+                alloc.status = "paid"
             else:
-                # Beneficiary: send real money via Paystack
-                beneficiary_id = int(alloc["destination"].split(":")[1])
-                beneficiary = db.query(models.Beneficiary).filter_by(id=beneficiary_id, user_id=user_id).first()
-                if not beneficiary:
-                    # Mark allocation as failed if beneficiary was deleted
-                    alloc["status"] = "failed"
-                    alloc["reason"] = "beneficiary_not_found"
-                    db.add(models.LedgerEntry(
-                        user_id=user_id, account_type="salary", account_id=None,
-                        entry_type="credit", amount_kobo=alloc["paid"], reference=ref,
-                        description=f"Reversal: split rule {alloc['rule_id']} beneficiary missing",
-                    ))
-                    continue
+                # Beneficiary: hold the money "in transit" until Paystack confirms
+                beneficiary_id = int(a["destination"].split(":")[1])
+                db.add(models.LedgerEntry(
+                    user_id=user_id, account_type="in_transit", account_id=None,
+                    entry_type="credit", amount_kobo=a["paid"], reference=ref,
+                    description=f"Transfer to beneficiary {beneficiary_id} pending",
+                ))
+                alloc.status = "pending"
+                transfer = models.Transfer(
+                    user_id=user_id, split_id=split.id, allocation_id=alloc.id,
+                    beneficiary_id=beneficiary_id,
+                    # Random but STORED: every retry reuses this exact reference
+                    reference=f"psplit-tr-{uuid.uuid4().hex[:20]}",
+                    amount_kobo=a["paid"], status="pending",
+                )
+                db.add(transfer)
+                db.flush()
+                new_transfer_ids.append(transfer.id)
 
-                # Create recipient (cached in a real app; created each time here for simplicity)
-                try:
-                    rec = paystack_client.create_transfer_recipient(
-                        beneficiary.name, beneficiary.account_number, "057"  # Zenith test code
-                    )
-                    recipient_code = rec["recipient_code"]
-                except paystack_client.PaystackError:
-                    alloc["status"] = "failed"
-                    alloc["reason"] = "recipient_creation_failed"
-                    # Reverse the salary debit: money stays in salary
-                    db.add(models.LedgerEntry(
-                        user_id=user_id, account_type="salary", account_id=None,
-                        entry_type="credit", amount_kobo=alloc["paid"], reference=ref,
-                        description=f"Reversal: split rule {alloc['rule_id']} recipient failed",
-                    ))
-                    continue
-
-                # Transfer with idempotent reference
-                transfer_ref = f"split-{split.id}-rule-{alloc['rule_id']}"
-                try:
-                    paystack_client.initiate_transfer(
-                        alloc["paid"], recipient_code, transfer_ref,
-                        f"PaySplit rule {alloc['rule_id']}"
-                    )
-                    # Ledger: credit external (money left the system)
-                    db.add(models.LedgerEntry(
-                        user_id=user_id, account_type="external", account_id=None,
-                        entry_type="credit", amount_kobo=alloc["paid"], reference=ref,
-                        description=f"Transfer to beneficiary {beneficiary_id}",
-                    ))
-                except paystack_client.PaystackError as e:
-                    alloc["status"] = "failed"
-                    alloc["reason"] = str(e)
-                    # Reverse the salary debit: money stays in salary
-                    db.add(models.LedgerEntry(
-                        user_id=user_id, account_type="salary", account_id=None,
-                        entry_type="credit", amount_kobo=alloc["paid"], reference=ref,
-                        description=f"Reversal: split rule {alloc['rule_id']} transfer failed",
-                    ))
-
+        split.status = transfers.compute_split_status(allocation_rows)
         db.commit()
-
-        # Send receipt (non-blocking — failure doesn't affect the split)
-        user = db.get(models.User, user_id)
-        if user:
-            email_client.send_email(
-                to_email=user.email,
-                subject="PaySplit: Your salary has been split",
-                text=(
-                    f"Hi,\n\n"
-                    f"Your salary of ₦{income_kobo / 100:,.2f} has been processed.\n"
-                    f"Status: {result['status']}\n"
-                    f"Remaining in salary account: ₦{result['remaining_kobo'] / 100:,.2f}\n\n"
-                    f"Log in to view your ledger and balances.\n\n"
-                    f"— PaySplit"
-                ),
-            )
     except IntegrityError:
         # Two identical requests raced: the database kept one, so return it
         db.rollback()
@@ -193,5 +161,29 @@ def record_split(user_id: int, income_kobo: int, idempotency_key: str, db: Sessi
             return existing
         raise ValueError("Could not record split")
 
+    # Step 2: the books are saved, now send the money
+    for transfer_id in new_transfer_ids:
+        transfers.dispatch_transfer(db, transfer_id)
+
     db.refresh(split)
+
+    # Receipt email: a failure here must never affect the split
+    try:
+        user = db.get(models.User, user_id)
+        if user:
+            email_client.send_email(
+                to_email=user.email,
+                subject="PaySplit: Your salary has been split",
+                text=(
+                    f"Hi,\n\n"
+                    f"Your salary of NGN {income_kobo / 100:,.2f} has been processed.\n"
+                    f"Status: {split.status}\n"
+                    f"Remaining in salary account: NGN {result['remaining_kobo'] / 100:,.2f}\n\n"
+                    f"Log in to view your ledger and balances.\n\n"
+                    f"- PaySplit"
+                ),
+            )
+    except Exception as exc:
+        print(f"Receipt email failed: {exc}")
+
     return split

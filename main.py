@@ -14,7 +14,6 @@ import security
 import engine
 import payments
 from deps import get_db, current_user, require_kyc_approved
-
 from dojah_client import verify_nin, verify_bvn
 
 Base.metadata.create_all(db_engine)
@@ -53,6 +52,7 @@ class BeneficiaryCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     category: str = Field(min_length=1, max_length=50)
     bank_name: str = Field(min_length=1, max_length=100)
+    bank_code: str = Field(pattern=r"^\d{3,6}$")      # e.g. 057 for Zenith in Paystack test mode
     account_number: str = Field(pattern=r"^\d{10}$")
     account_name: str | None = Field(default=None, max_length=100)
     narration: str | None = Field(default=None, max_length=200)
@@ -62,6 +62,7 @@ class BeneficiaryUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
     category: str | None = Field(default=None, min_length=1, max_length=50)
     bank_name: str | None = Field(default=None, min_length=1, max_length=100)
+    bank_code: str | None = Field(default=None, pattern=r"^\d{3,6}$")
     account_number: str | None = Field(default=None, pattern=r"^\d{10}$")
     account_name: str | None = Field(default=None, max_length=100)
     narration: str | None = Field(default=None, max_length=200)
@@ -72,6 +73,7 @@ class BeneficiaryResponse(BaseModel):
     name: str
     category: str
     bank_name: str
+    bank_code: str | None = None
     account_number: str
     account_name: str | None = None
     narration: str | None = None
@@ -139,9 +141,19 @@ class SplitResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class AllocationResponse(BaseModel):
+    rule_id: int
+    destination: str
+    requested_kobo: int
+    paid_kobo: int
+    status: str
+    reason: str | None = None
+    model_config = {"from_attributes": True}
+
+
 class KycRequest(BaseModel):
     id_type: Literal["nin", "bvn"]
-    id_number: str
+    id_number: str = Field(pattern=r"^\d{11}$")
 
 
 # ---------- Health and auth ----------
@@ -227,7 +239,8 @@ def delete_wallet(wallet_id: int, user: models.User = Depends(current_user), db:
 def create_beneficiary(body: BeneficiaryCreate, user: models.User = Depends(current_user), db: Session = Depends(get_db)):
     beneficiary = models.Beneficiary(
         user_id=user.id, name=body.name, category=body.category,
-        bank_name=body.bank_name, account_number=body.account_number,
+        bank_name=body.bank_name, bank_code=body.bank_code,
+        account_number=body.account_number,
         account_name=body.account_name, narration=body.narration,
     )
     db.add(beneficiary)
@@ -246,7 +259,7 @@ def update_beneficiary(beneficiary_id: int, body: BeneficiaryUpdate, user: model
     beneficiary = db.query(models.Beneficiary).filter_by(id=beneficiary_id, user_id=user.id).first()
     if not beneficiary:
         raise HTTPException(status_code=404, detail="Beneficiary not found")
-    for field in ("name", "category", "bank_name", "account_number", "account_name", "narration"):
+    for field in ("name", "category", "bank_name", "bank_code", "account_number", "account_name", "narration"):
         value = getattr(body, field)
         if value is not None:
             setattr(beneficiary, field, value)
@@ -353,6 +366,8 @@ def get_balances(user: models.User = Depends(current_user), db: Session = Depend
     for w in db.query(models.Wallet).filter_by(user_id=user.id).all():
         bal = _sum(db, user.id, "wallet", "credit", w.id) - _sum(db, user.id, "wallet", "debit", w.id)
         balances.append(BalanceResponse(account_type="wallet", account_id=w.id, balance_kobo=bal))
+    in_transit = _sum(db, user.id, "in_transit", "credit") - _sum(db, user.id, "in_transit", "debit")
+    balances.append(BalanceResponse(account_type="in_transit", account_id=None, balance_kobo=in_transit))
     return balances
 
 
@@ -383,13 +398,18 @@ def get_split(split_id: int, user: models.User = Depends(current_user), db: Sess
     return split
 
 
+@app.get("/splits/{split_id}/allocations", response_model=list[AllocationResponse])
+def get_split_allocations(split_id: int, user: models.User = Depends(current_user), db: Session = Depends(get_db)):
+    split = db.query(models.Split).filter_by(id=split_id, user_id=user.id).first()
+    if not split:
+        raise HTTPException(status_code=404, detail="Split not found")
+    return db.query(models.Allocation).filter_by(split_id=split.id).order_by(models.Allocation.id).all()
+
+
+# ---------- KYC ----------
+
 @app.post("/kyc/verify")
-def verify_kyc(
-    body: KycRequest,
-    user: models.User = Depends(current_user),
-    db: Session = Depends(get_db)
-):
-    # Route to the correct verification function based on the user's choice
+def verify_kyc(body: KycRequest, user: models.User = Depends(current_user), db: Session = Depends(get_db)):
     if body.id_type == "nin":
         success, data = verify_nin(body.id_number)
     else:
@@ -399,10 +419,9 @@ def verify_kyc(
         user.kyc_status = "approved"
         db.commit()
         return {"status": "approved", "message": f"{body.id_type.upper()} verified successfully"}
-    else:
+
+    # A failed attempt never downgrades someone who is already approved
+    if user.kyc_status != "approved":
         user.kyc_status = "rejected"
         db.commit()
-        raise HTTPException(
-            status_code=400,
-            detail=f"KYC verification failed: {data.get('error', 'Unknown error')}"
-        )
+    raise HTTPException(status_code=400, detail="KYC verification failed")

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 import engine
 import models
 import paystack_client
+import transfers
 from deps import get_db, current_user, require_kyc_approved
 
 router = APIRouter()
@@ -36,6 +37,15 @@ class PaymentResponse(BaseModel):
     reference: str
     amount_kobo: int
     status: str
+    model_config = {"from_attributes": True}
+
+
+class TransferResponse(BaseModel):
+    reference: str
+    beneficiary_id: int
+    amount_kobo: int
+    status: str
+    failure_reason: str | None = None
     model_config = {"from_attributes": True}
 
 
@@ -103,7 +113,12 @@ def list_payments(user: models.User = Depends(current_user), db: Session = Depen
     return db.query(models.Payment).filter_by(user_id=user.id).order_by(models.Payment.created_at.desc()).all()
 
 
-# ---------- Admin pay-in (real Paystack test payment) ----------
+@router.get("/transfers", response_model=list[TransferResponse])
+def list_transfers(user: models.User = Depends(current_user), db: Session = Depends(get_db)):
+    return db.query(models.Transfer).filter_by(user_id=user.id).order_by(models.Transfer.created_at.desc()).all()
+
+
+# ---------- Admin: pay-in and reconciliation ----------
 
 @router.post("/admin/pay-in", status_code=201)
 def admin_pay_in(body: PayInRequest, admin: models.User = Depends(require_admin),
@@ -128,6 +143,37 @@ def admin_pay_in(body: PayInRequest, admin: models.User = Depends(require_admin)
         raise HTTPException(status_code=502, detail=f"Payment provider error: {exc}")
 
     return {"reference": reference, "authorization_url": data.get("authorization_url")}
+
+
+@router.post("/admin/transfers/reconcile")
+def reconcile_transfers(admin: models.User = Depends(require_admin), db: Session = Depends(get_db)):
+    """
+    Compares every pending transfer with Paystack's record of truth and settles it.
+    A transfer Paystack has never seen is re-sent with the SAME reference, so it cannot pay twice.
+    """
+    pending = [(t.id, t.reference) for t in db.query(models.Transfer).filter_by(status="pending").all()]
+    results = []
+    for transfer_id, reference in pending:
+        try:
+            data = paystack_client.verify_transfer(reference)
+        except paystack_client.PaystackError as exc:
+            if exc.definite and "not found" in str(exc).lower():
+                transfers.dispatch_transfer(db, transfer_id)
+                results.append({"reference": reference, "action": "re-sent"})
+            else:
+                results.append({"reference": reference, "action": "provider_unreachable"})
+            continue
+
+        status = (data.get("status") or "").lower()
+        if status == "success":
+            transfers.settle_transfer(db, transfer_id, "success")
+            results.append({"reference": reference, "action": "settled_success"})
+        elif status in ("failed", "reversed"):
+            transfers.settle_transfer(db, transfer_id, "failed", status)
+            results.append({"reference": reference, "action": "settled_failed"})
+        else:
+            results.append({"reference": reference, "action": f"still_{status or 'pending'}"})
+    return {"checked": len(pending), "results": results}
 
 
 # ---------- Paystack webhook ----------
@@ -175,17 +221,23 @@ async def paystack_webhook(request: Request, db: Session = Depends(get_db)):
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid JSON")
 
-    # 2. Handle transfer events (these come from our own outgoing transfers)
-    if event.get("event") in ("transfer.success", "transfer.failed"):
+    event_name = event.get("event")
+
+    # 2. Results of our own outgoing transfers
+    if event_name in ("transfer.success", "transfer.failed", "transfer.reversed"):
         data = event.get("data") or {}
-        ref = data.get("reference", "")
-        status = "success" if event["event"] == "transfer.success" else "failed"
-        # In a production system, you would update a Transfer record here.
-        # For this assessment, the transfer status is visible in Paystack's dashboard.
-        return {"status": f"transfer_{status}", "reference": ref}
+        reference = data.get("reference")
+        transfer = db.query(models.Transfer).filter_by(reference=reference).first() if reference else None
+        if not transfer:
+            return {"status": "unknown_transfer"}
+        if event_name == "transfer.success":
+            settled = transfers.settle_transfer(db, transfer.id, "success")
+        else:
+            settled = transfers.settle_transfer(db, transfer.id, "failed", event_name)
+        return {"status": "settled" if settled else "already_final"}
 
     # 3. We only act on money arriving
-    if event.get("event") != "charge.success":
+    if event_name != "charge.success":
         return {"status": "ignored"}
 
     data = event.get("data") or {}

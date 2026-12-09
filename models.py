@@ -4,13 +4,17 @@ from sqlalchemy import (Column, Integer, BigInteger, String, DateTime,
 from database import Base
 
 
+def _now():
+    return datetime.now(timezone.utc)
+
+
 class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True)
     email = Column(String, unique=True, nullable=False, index=True)
     password_hash = Column(String, nullable=False)
     kyc_status = Column(String, nullable=False, default="not_started")
-    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at = Column(DateTime, default=_now)
 
 
 class Wallet(Base):
@@ -29,6 +33,7 @@ class Beneficiary(Base):
     name = Column(String, nullable=False)
     category = Column(String, nullable=False)
     bank_name = Column(String, nullable=False)
+    bank_code = Column(String, nullable=True)       # needed to send money (Paystack bank code)
     account_number = Column(String, nullable=False)
     account_name = Column(String, nullable=True)
     narration = Column(String, nullable=True)
@@ -45,7 +50,7 @@ class SplitRule(Base):
     value = Column(BigInteger, nullable=False)  # kobo for fixed, basis points for percentage
     priority = Column(Integer, nullable=False)
     status = Column(String, nullable=False, default="active")
-    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at = Column(DateTime, default=_now)
 
     __table_args__ = (
         UniqueConstraint("wallet_id"),
@@ -58,13 +63,13 @@ class LedgerEntry(Base):
     __tablename__ = "ledger_entries"
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
-    account_type = Column(String, nullable=False)   # "salary", "wallet", "external"
+    account_type = Column(String, nullable=False)   # "salary", "wallet", "in_transit", "external"
     account_id = Column(Integer, nullable=True)     # wallet_id if account_type="wallet"
     entry_type = Column(String, nullable=False)     # "debit" or "credit"
     amount_kobo = Column(BigInteger, nullable=False)
     reference = Column(String, nullable=False, index=True)
     description = Column(String, nullable=True)
-    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at = Column(DateTime, default=_now)
 
 
 class Split(Base):
@@ -74,11 +79,40 @@ class Split(Base):
     income_kobo = Column(BigInteger, nullable=False)
     status = Column(String, nullable=False, default="pending")  # pending, completed, partial, failed
     idempotency_key = Column(String, nullable=False)
-    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at = Column(DateTime, default=_now)
 
     __table_args__ = (
         UniqueConstraint("user_id", "idempotency_key", name="uq_split_user_key"),
     )
+
+
+class Allocation(Base):
+    """One row per rule per split: what was requested, what happened, and why."""
+    __tablename__ = "allocations"
+    id = Column(Integer, primary_key=True)
+    split_id = Column(Integer, ForeignKey("splits.id"), nullable=False, index=True)
+    rule_id = Column(Integer, nullable=False)
+    destination = Column(String, nullable=False)     # "wallet:3" or "beneficiary:2"
+    requested_kobo = Column(BigInteger, nullable=False)
+    paid_kobo = Column(BigInteger, nullable=False, default=0)
+    status = Column(String, nullable=False)          # paid, pending, skipped, failed
+    reason = Column(String, nullable=True)
+
+
+class Transfer(Base):
+    """An outgoing payment to a beneficiary. The reference makes retries safe."""
+    __tablename__ = "transfers"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    split_id = Column(Integer, ForeignKey("splits.id"), nullable=False, index=True)
+    allocation_id = Column(Integer, ForeignKey("allocations.id"), nullable=False)
+    beneficiary_id = Column(Integer, nullable=False)
+    reference = Column(String, nullable=False, unique=True, index=True)
+    amount_kobo = Column(BigInteger, nullable=False)
+    status = Column(String, nullable=False, default="pending")  # pending, success, failed
+    failure_reason = Column(String, nullable=True)
+    created_at = Column(DateTime, default=_now)
+    updated_at = Column(DateTime, default=_now)
 
 
 class VirtualAccount(Base):
@@ -90,7 +124,7 @@ class VirtualAccount(Base):
     account_number = Column(String, nullable=False)
     account_name = Column(String, nullable=True)
     bank_name = Column(String, nullable=True)
-    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at = Column(DateTime, default=_now)
 
 
 class Payment(Base):
@@ -101,4 +135,4 @@ class Payment(Base):
     reference = Column(String, nullable=False, unique=True, index=True)
     amount_kobo = Column(BigInteger, nullable=False)
     status = Column(String, nullable=False, default="received")  # received, held_kyc, processed
-    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at = Column(DateTime, default=_now)
