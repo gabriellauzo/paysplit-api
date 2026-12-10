@@ -8,7 +8,6 @@ os.environ["DATABASE_URL"] = "sqlite:///" + Path(_tmp, "test.db").as_posix()
 os.environ["JWT_SECRET"] = "test-secret-for-pytest-only-0123456789abcdef"
 os.environ["PAYSTACK_SECRET_KEY"] = "sk_test_unit_secret"
 os.environ["ADMIN_EMAILS"] = "admin@example.com"
-os.environ["ENABLE_SCHEDULER"] = "false"
 os.environ.pop("ALLOW_MANUAL_INCOME", None)
 
 import pytest
