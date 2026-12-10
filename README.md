@@ -21,9 +21,10 @@ It covers: signup and email verification, KYC with Dojah, a wallet and a split r
 All provider calls run in sandbox or test mode. No real money moves.
 
 1. Open `/docs` on the live URL.
-2. Use the demo account (test mode only): `gabriellaifunanya542+live@gmail.com` / `password123`.
+2. Use the demo account (test mode only): `demo@paysplit-test.com` / `password123`.
 3. Click **Authorize** and paste the token from `POST /auth/login`.
 4. Income is started by an admin: `POST /admin/pay-in` returns a Paystack checkout link. Pay with Paystack's test card (see Paystack's "Test payments" page). The signed webhook then runs the split.
+5. Don't test `/webhooks/paystack` from `/docs`. It always answers `401 Invalid signature` unless Paystack signed the request.
 
 New signups work too, but the email verification token is sent to a Mailtrap test inbox owned by the developer, so a demo account is the easiest way to explore.
 
@@ -62,7 +63,7 @@ Secrets live only in `.env` locally and in Render's environment settings when de
 
 **Rules.** One rule per destination (enforced by the database), fixed or percentage, with a priority from 1 to 10. Percentages are stored as basis points (10000 = 100%) and can never total more than 100%.
 
-**Income.** Money only counts when Paystack sends a signed `charge.success` webhook. The signature (HMAC-SHA512 of the raw body) is checked, and the payment reference is unique in the database, so a repeated event cannot create a second payment or split. There is no endpoint that lets a user create their own income.
+**Income.** Money only counts when Paystack sends a signed `charge.success` webhook. The signature (HMAC-SHA512 of the raw body) is checked, and the payment reference is unique in the database, so a repeated event cannot create a second payment or split. There is no endpoint that lets a user create their own income. Calling `POST /webhooks/paystack` by hand (for example from `/docs`) returns `401 Invalid signature`. That is expected: only requests signed by Paystack with the secret key are accepted, which is what stops forged "money arrived" messages.
 
 **Split engine.** Rules run in priority order. Percentages use the original income and round down. A rule that does not fit the remaining money is skipped, never part-paid, and the reason is stored. Whatever remains stays in the salary account. A split is `completed`, `partial`, `failed`, or `pending` while transfers are in flight.
 
@@ -135,4 +136,4 @@ These are real gaps, listed so nothing is hidden.
 6. **Tokens are not revoked on password reset;** they expire after 60 minutes. There are no refresh tokens or MFA.
 7. **Not built:** PDF statements, notification preferences, structured JSON logging, a user data export, per-attempt transfer retry records, moving money from a wallet back to the salary account, a close-wallet flow for wallets with history (wallets with a rule or history cannot be deleted), and international KYC adapters.
 8. **Emails go to a Mailtrap test inbox,** not to real addresses.
-9. **Webhook parsing is not fully behind the provider interface.** Signature checking and all outgoing calls go through `PaymentProvider`, but the event names and payload shape (for example `charge.success`) are read in the `/webhooks/paystack` route. A second payment provider would need its own webhook route or a small event-normalising step.
+9. **Webhook parsing is not fully behind the provider interface.** Signature checking and the outgoing calls (collection account, pay-in, transfer status) go through `PaymentProvider`. But the `/webhooks/paystack` route itself reads Paystack's event names (`charge.success`, `transfer.success`, `transfer.failed`) and payload fields (the customer code, our metadata, and the amount in kobo). A second payment provider would need its own webhook route or a small event-normalising step.
