@@ -8,13 +8,15 @@ Backend for a salary-splitting fintech app. Salary arrives through a confirmed P
 - **Demo video:** see the Demo section below
 - **Stack:** Python, FastAPI, SQLAlchemy, SQLite locally and Postgres (Neon) when deployed, Paystack and Dojah sandboxes, Mailtrap, pytest, Render
 
-## Demo
+Demo
 
-A 3 to 5 minute walkthrough of the key flows, recorded against the live API. It has on-screen captions and no narration.
+Demo video: coming soon. The 3 to 5 minute walkthrough is being finished and uploaded, and its link will be added to this section as soon as it is ready.
 
-**[Watch the demo video](TODO-PASTE-YOUR-VIDEO-LINK-HERE)**
+Link: to be added
 
-It covers: signup and email verification, KYC with Dojah, a wallet and a split rule, a real Paystack test payment, the signed webhook that triggers the split, ledger balances and history, the receipt and CSV statement, notifications and the audit log, rate limiting, and the passing test suite. A short caption near the end lists the known limitations below.
+The video will cover: signup and email verification, KYC with Dojah, a wallet and a split rule, a real Paystack test payment, the signed webhook that triggers the split, ledger balances and history, the receipt and CSV statement, notifications and the audit log, rate limiting, and the passing test suite.
+
+Until then, every flow can be tried directly on the live API. See "Try it yourself" below.
 
 ## Try it yourself
 
